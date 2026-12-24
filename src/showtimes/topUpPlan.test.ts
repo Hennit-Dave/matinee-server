@@ -22,7 +22,7 @@ const FILMS = Array.from({ length: 38 }, (_, i) => 1000 + i);
 const after = (days: number) => new Date(NOW.getTime() + days * DAY_MS);
 const live = (rows: readonly SeedShowtime[]): ExistingShowtime[] => rows.map((r) => ({ ...r, cancelledAt: null }));
 const keyOf = (r: Pick<SeedShowtime, 'screenId' | 'startsAt'>) => showtimeKey(r.screenId, r.startsAt);
-const firstShowing = (movieId: number, rows: readonly SeedShowtime[]) =>
+const firstShowing = (movieId: number, rows: readonly Pick<SeedShowtime, 'movieId' | 'startsAt'>[]) =>
   rows.filter((r) => r.movieId === movieId).sort((a, b) => a.startsAt.getTime() - b.startsAt.getTime())[0];
 
 test('an empty schedule is booked for 60 days: evenings all the way, earlier showings only close to the day', () => {
