@@ -1,4 +1,4 @@
-import { Worker } from 'bullmq';
+import { Queue, Worker } from 'bullmq';
 import { createBookingRepo } from '../bookings/bookingRepo.js';
 import { createBookingService } from '../bookings/bookingService.js';
 import { readHoldCaps } from '../bookings/holdCaps.js';
@@ -6,20 +6,24 @@ import { createRedisHoldStore } from '../bookings/holdStore.js';
 import { createRedisRyowStore } from '../bookings/ryow.js';
 import { closeDbClients, createDbClients } from '../db/clients.js';
 import { createLogger } from '../http/logger.js';
+import { createTmdbMovieSource } from '../movies/tmdb.js';
 import { createStripeEventRepo } from '../payments/eventRepo.js';
 import { createOrderRepo } from '../payments/orderRepo.js';
 import { handlePaymentSucceeded, type PaymentJobPayload } from '../payments/processor.js';
 import { settleCancelledShowtime, type CancelRefundPayload } from '../payments/cancelRefund.js';
 import { createStripeGateway } from '../payments/stripe.js';
 import { createShowtimeCancelRepo } from '../showtimes/cancelRepo.js';
+import { createShowtimeTopUp } from '../showtimes/topUp.js';
 import { createBullMqConnection, createRedisClient } from './connection.js';
 import { JOB_PAYMENT_SUCCEEDED, JOB_SHOWTIME_CANCELLED, PAYMENT_QUEUE_NAME } from './queue.js';
+import { JOB_SHOWTIMES_TOP_UP, handleTopUpJob, startTopUpSchedule } from './topUpJob.js';
 import { captureException, initSentry } from '../observability/sentry.js';
 
 /**
  * The payment worker (ADR 0019), a SEPARATE always-on process from the API: the webhook enqueues and returns
  * 200, and this process does the confirm/refund work with retries and backoff. It runs on the same Railway
- * Redis as the rest of the app (ADR 0008) — never the Upstash "Jobapplicationmanager" DB.
+ * Redis as the rest of the app (ADR 0008) — never the Upstash "Jobapplicationmanager" DB. It also keeps the
+ * showtime schedule topped up, on start and once a day (ADR 0022).
  *
  *   npm run worker            (built)       npm run dev:worker        (tsx watch)
  */
@@ -64,6 +68,12 @@ const orderRepo = createOrderRepo(db);
 const eventRepo = createStripeEventRepo(db);
 const showtime = createShowtimeCancelRepo(db);
 
+// Optional on purpose: without the token payments still run, and each top-up job fails loudly (ADR 0022).
+const tmdbReadToken = process.env.TMDB_READ_TOKEN;
+const topUp = tmdbReadToken
+  ? createShowtimeTopUp({ primary: db.primary, movies: createTmdbMovieSource({ readToken: tmdbReadToken, logger }), logger })
+  : undefined;
+
 const worker = new Worker(
   PAYMENT_QUEUE_NAME,
   async (job) => {
@@ -71,6 +81,8 @@ const worker = new Worker(
       await handlePaymentSucceeded({ repo: orderRepo, gateway, bookings, events: eventRepo, showtime, logger }, job.data as PaymentJobPayload);
     } else if (job.name === JOB_SHOWTIME_CANCELLED) {
       await settleCancelledShowtime({ repo: orderRepo, gateway, bookings: bookingRepo, holds, logger }, job.data as CancelRefundPayload);
+    } else if (job.name === JOB_SHOWTIMES_TOP_UP) {
+      await handleTopUpJob(topUp);
     }
     // Any other job kind is acked (nothing to do).
   },
@@ -102,9 +114,13 @@ worker.on('failed', (job, err) => {
 
 logger.info('worker_started', { note: PAYMENT_QUEUE_NAME });
 
+const queue = new Queue(PAYMENT_QUEUE_NAME, { connection: bullMq });
+void startTopUpSchedule(queue, logger);
+
 async function shutdown(signal: NodeJS.Signals): Promise<void> {
   logger.info('worker_shutting_down', { reason: signal });
   await worker.close();
+  await queue.close();
   bullMq.disconnect();
   redis.disconnect();
   await closeDbClients(db);

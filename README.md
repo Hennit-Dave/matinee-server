@@ -91,6 +91,21 @@ After pulling this change, add the table and the seats: `npm run db:migrate`, th
 `npm run db:seed -- --seats-only` (seats only: no TMDB token needed, no showtime or price touched).
 A plain `npm run db:seed` also seeds seats.
 
+## Keeping showtimes booked
+
+`npm run db:seed` sets up an empty database. After that the worker keeps the schedule booked by itself, a minute after it
+starts and every day at 03:00 UTC (ADR 0022). It adds new rows only, so no existing screening, price or booking changes.
+
+| Showing (UTC) | Booked ahead |
+|---|---|
+| 20:30 | 60 days |
+| 17:45 | 14 days |
+| 14:30 | 3 days |
+
+Earlier showings open later so that a new film finds free slots within days. The worker needs `TMDB_READ_TOKEN`; without it
+payments still run, and the top-up job fails in the log and in Sentry. In the worker log, look for
+`showtime_top_up_completed`.
+
 ## Seat holds and bookings
 
 A seat is never sold twice. Two layers, each testable alone (ADR 0015): a Redis hold decides who may *try*,
@@ -271,9 +286,9 @@ migration moves to a release/pre-deploy phase first (documented in `ARCHITECTURE
 
 Shared (both services): `DATABASE_URL` (pooled primary) · `DATABASE_READ_URL` (pooled replica) ·
 `DATABASE_DIRECT_URL` (unpooled, migrations only) · `REDIS_URL` (private Railway Redis) · `STRIPE_SECRET_KEY` ·
-`TRAFFIC_PROFILE` (`default`) · `SENTRY_DSN` (optional — error tracking; unset ⇒ Sentry no-ops and the server still boots).
+`TMDB_READ_TOKEN` (the worker uses it for the showtime top-up) · `TRAFFIC_PROFILE` (`default`) · `SENTRY_DSN` (optional — error tracking; unset ⇒ Sentry no-ops and the server still boots).
 
-API only: `STRIPE_WEBHOOK_SECRET` · `ADMIN_API_KEY` · `TMDB_READ_TOKEN` · `PORT`.
+API only: `STRIPE_WEBHOOK_SECRET` · `ADMIN_API_KEY` · `PORT`.
 
 Production tuning: `WAITING_ROOM_MAX_ACTIVE=100` (default 2 is a demo) · `MAX_IN_FLIGHT=250` (real knee set by
 `load-tests/ramp.js`) · the other knobs stay at their defaults (`WAITING_ROOM_ENABLED` on,

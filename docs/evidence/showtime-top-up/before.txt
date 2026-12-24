@@ -1,0 +1,10 @@
+# Baseline: the production database (Neon, read only), 2026-12-24, main @ 553aa99
+
+SELECT count(*) AS total, count(*) FILTER (WHERE starts_at > now()) AS upcoming, max(starts_at) AS last_start FROM showtimes;
+
+ total | upcoming | last_start
+-------+----------+--------------------------
+   555 |        0 | 2026-12-21T20:30:00.000Z
+
+The schedule ran out because `npm run db:seed` is run by hand and books 30 days. The app shows its designed empty
+state for every film; nothing in the app or API is broken.
