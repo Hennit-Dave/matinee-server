@@ -88,10 +88,14 @@ export function buildSeedSeats(screens: readonly SeedScreen[] = SEED_SCREENS): S
   return screens.flatMap((screen) => buildSeatGrid(screen.id, screen.totalSeats, screen.layout));
 }
 
-const DAILY_SLOTS_UTC = [
-  { hour: 14, minute: 30, isMatinee: true },
-  { hour: 17, minute: 45, isMatinee: false },
-  { hour: 20, minute: 30, isMatinee: false },
+/**
+ * The three daily showing times. `opensDaysAhead` is only used by the daily top-up (ADR 0022): how many days
+ * ahead, today included, that time of day is booked. The one-off seed ignores it and fills every slot.
+ */
+export const DAILY_SLOTS_UTC = [
+  { hour: 14, minute: 30, isMatinee: true, opensDaysAhead: 3 },
+  { hour: 17, minute: 45, isMatinee: false, opensDaysAhead: 14 },
+  { hour: 20, minute: 30, isMatinee: false, opensDaysAhead: 60 },
 ] as const;
 
 export const SEED_DAYS = 30;
@@ -99,7 +103,7 @@ export const PRICE_MATINEE_CENTS = 1200;
 export const PRICE_STANDARD_CENTS = 1550;
 export const PRICE_IMAX_CENTS = 1850;
 
-function priceForSlot(screenId: string, isMatinee: boolean): number {
+export function priceForSlot(screenId: string, isMatinee: boolean): number {
   if (screenId === LOAD_TEST_SCREEN_ID) return PRICE_IMAX_CENTS;
   return isMatinee ? PRICE_MATINEE_CENTS : PRICE_STANDARD_CENTS;
 }

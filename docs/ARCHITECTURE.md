@@ -10,6 +10,7 @@ Everything runs in two places, kept close for latency:
 - **Railway** (Hobby plan, EU West / Amsterdam) — two always-on services from this one repo:
   - `api` — the HTTP API. Public domain, `GET /health` as its healthcheck. Runs migrations on start, then serves.
   - `worker` — the BullMQ worker. **Portless private service: no public domain, no HTTP listener, no healthcheck.**
+    Settles payments and refunds, and tops up the showtime schedule on start and once a day (ADR 0022).
   - a **Redis service** (private, no public access) — seat holds, rate limits, the waiting room, and the BullMQ
     transport.
 - **Neon** (AWS eu-west-2 / London) — the Postgres, with:
