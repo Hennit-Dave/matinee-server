@@ -18,7 +18,7 @@ reasoning.
 
 ## Next
 
-1. **Dave, before merging:** add `TMDB_READ_TOKEN` to the `worker` service in Railway (the `api` service already has it).
+1. Done 2026-12-24, on Dave's yes: the Railway `worker` service now has `TMDB_READ_TOKEN`, as a reference to the `api` one.
 2. **Dave:** squash-merge. About a minute after the new worker starts, its log should say `showtime_top_up_completed` with
    385 added, or a few less later in the day.
 3. Check production with the query in `docs/evidence/showtime-top-up/before.txt` and save the result beside it.
