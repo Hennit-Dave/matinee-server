@@ -106,10 +106,16 @@ export function createFakeOrderRepo(): FakeOrderRepo {
           .flatMap((o) => o.seatIds),
       );
     },
-    async findAbandonedOrders(olderThan, limit = 50) {
+    async findAbandonedOrders(olderThan, limit = 50, after) {
       return [...repo.orders.values()]
-        .filter((o) => o.status === 'requires_payment' && o.createdAt.getTime() < olderThan.getTime())
-        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+        .filter((o) => {
+          if (o.status !== 'requires_payment' || o.createdAt.getTime() >= olderThan.getTime()) return false;
+          if (!after) return true;
+          const t = o.createdAt.getTime();
+          const at = after.createdAt.getTime();
+          return t > at || (t === at && o.id > after.id);
+        })
+        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
         .slice(0, limit);
     },
     async findByPaymentIntentId(paymentIntentId) {

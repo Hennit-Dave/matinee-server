@@ -72,6 +72,7 @@ test('never closes an order if Stripe refuses to cancel (payment went through)',
   const gateway = createFakePaymentGateway();
   const { order, pi } = await seedOrder(repo, gateway, new Date(now - ORDER_ABANDON_AFTER_MS - 1_000), 'paid-race');
   gateway.cancelFails.add(pi.id);
+  gateway.intents.get(pi.id)!.status = 'succeeded';
 
   const summary = await closeAbandonedOrders({
     repo,
@@ -82,4 +83,67 @@ test('never closes an order if Stripe refuses to cancel (payment went through)',
 
   assert.deepEqual(summary, { checked: 1, closed: 0, skippedHeld: 0, skippedUnclosed: 1 });
   assert.equal(repo.orders.get(order.id)?.status, 'requires_payment');
+});
+
+test('marks an order failed if cancel throws because Stripe already canceled the PaymentIntent', async () => {
+  const now = Date.now();
+  const repo = createFakeOrderRepo();
+  const gateway = createFakePaymentGateway();
+  const { order, pi } = await seedOrder(repo, gateway, new Date(now - ORDER_ABANDON_AFTER_MS - 1_000), 'already-canceled');
+  gateway.cancelFails.add(pi.id);
+  gateway.intents.get(pi.id)!.status = 'canceled';
+
+  const summary = await closeAbandonedOrders({
+    repo,
+    gateway,
+    holds: { heldBy: async () => [] },
+    now: () => now,
+  });
+
+  assert.deepEqual(summary, { checked: 1, closed: 1, skippedHeld: 0, skippedUnclosed: 0 });
+  assert.equal(repo.orders.get(order.id)?.status, 'failed');
+});
+
+test('uncloseable orders do not block orders behind them past the batch limit', async () => {
+  const now = Date.now();
+  const repo = createFakeOrderRepo();
+  const gateway = createFakePaymentGateway();
+  const old = new Date(now - ORDER_ABANDON_AFTER_MS - 10_000);
+
+  // Create 52 abandoned orders: first 50 cannot be closed (already succeeded), last 2 can.
+  const stuckIds: string[] = [];
+  for (let i = 0; i < 52; i++) {
+    const pi = await gateway.createPaymentIntent({ amountCents: 2000, currency: 'gbp', metadata: {}, idempotencyKey: `b-${i}` });
+    const order = await repo.createOrder({
+      reference: `44444444-4444-4444-8444-${String(i).padStart(12, '0')}`,
+      ownerId: OWNER,
+      showtimeId: SHOWTIME,
+      seatIds: [A1],
+      seatTotalCents: 1850,
+      feeCents: 150,
+      totalCents: 2000,
+      currency: 'gbp',
+      stripePaymentIntentId: pi.id,
+      idempotencyKey: `b-${i}`,
+    });
+    order.createdAt = new Date(old.getTime() + i);
+    if (i < 50) {
+      gateway.cancelFails.add(pi.id);
+      gateway.intents.get(pi.id)!.status = 'succeeded';
+      stuckIds.push(order.id);
+    }
+  }
+
+  const summary = await closeAbandonedOrders({
+    repo,
+    gateway,
+    holds: { heldBy: async () => [] },
+    now: () => now,
+  });
+
+  assert.equal(summary.closed, 2, 'orders behind 50 stuck orders must still be closed');
+  assert.equal(summary.skippedUnclosed, 50);
+  for (const id of stuckIds) {
+    assert.equal(repo.orders.get(id)?.status, 'requires_payment');
+  }
 });

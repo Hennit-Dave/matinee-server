@@ -111,12 +111,12 @@ test('stranger cannot cancel another user order (404)', async () => {
   assert.deepEqual(releasedCalls, []);
 });
 
-test('cancelling an already-failed order is an idempotent no-op', async () => {
+test('cancelling an already-failed order still retries releasing seats if Redis was down the first time', async () => {
   const { repo, gateway, service, releasedCalls } = boot();
   const { order } = await seedOrder(repo, gateway, 'failed');
 
   const result = await service.cancel({ reference: order.reference, ownerId: ALICE });
-  assert.deepEqual(result, { reference: order.reference, status: 'failed', released: [] });
-  assert.deepEqual(gateway.cancelled, []);
-  assert.deepEqual(releasedCalls, []);
+  assert.deepEqual(result, { reference: order.reference, status: 'failed', released: [A1, A2] });
+  assert.deepEqual(gateway.cancelled, [], 'already-failed order does not call Stripe cancel again');
+  assert.deepEqual(releasedCalls, [[A1, A2]], 'retries Redis release for already-failed order');
 });

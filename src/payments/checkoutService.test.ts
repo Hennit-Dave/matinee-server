@@ -61,7 +61,7 @@ test('an idempotent replay returns the SAME order and PaymentIntent (no second c
   assert.equal(second.reference, first.reference);
   assert.equal(second.clientSecret, first.clientSecret);
   assert.equal(gateway.intents.size, 1, 'no second PaymentIntent was created');
-  assert.equal(verifyCalls.length, 2, 'verified before and after create on the first call, skipped on replay');
+  assert.equal(verifyCalls.length, 3, 'verified before and after create on first call, plus before replaying an unpaid order');
 });
 
 test('an idempotency key reused with DIFFERENT seats is a 409, never a silent wrong answer', async () => {
@@ -194,6 +194,134 @@ test('crossing release where Stripe already succeeded keeps the order open so th
   const order = [...repo.orders.values()][0]!;
   assert.equal(order.reference, result.reference);
   assert.equal(order.status, 'requires_payment', 'never close an order whose PaymentIntent could not be cancelled');
+});
+
+test('replaying an open order whose hold has ended cancels the PaymentIntent, closes the order, and returns 409 seat_not_held', async () => {
+  const repo = createFakeOrderRepo();
+  const gateway = createFakePaymentGateway();
+  let held = true;
+  const service = createCheckoutService({
+    repo,
+    gateway,
+    bookings: {
+      verifyHolds: async (req) => {
+        if (!held) throw new ApiError('seat_not_held', { seatIds: [...req.seatIds] });
+        return { showtimeId: req.showtimeId, priceCents: 1200, seats: req.seatIds.map((id, i) => ({ id, row: 'A', number: i + 1 })) };
+      },
+    },
+  });
+
+  const first = await checkout(service, [A1, A2], 'key-expire-open');
+  held = false;
+
+  await assert.rejects(
+    checkout(service, [A1, A2], 'new-key-after-restart'),
+    (err) => err instanceof ApiError && err.code === 'seat_not_held',
+  );
+  const order = await repo.findByReference(first.reference);
+  assert.equal(order?.status, 'failed');
+  assert.equal(gateway.cancelled.length, 1);
+});
+
+test('replaying a same-key open order whose hold has ended cancels the PI, closes the order, and returns 409 seat_not_held', async () => {
+  const repo = createFakeOrderRepo();
+  const gateway = createFakePaymentGateway();
+  let held = true;
+  const service = createCheckoutService({
+    repo,
+    gateway,
+    bookings: {
+      verifyHolds: async (req) => {
+        if (!held) throw new ApiError('seat_not_held', { seatIds: [...req.seatIds] });
+        return { showtimeId: req.showtimeId, priceCents: 1200, seats: req.seatIds.map((id, i) => ({ id, row: 'A', number: i + 1 })) };
+      },
+    },
+  });
+
+  const first = await checkout(service, [A1, A2], 'same-key-expire');
+  held = false;
+
+  await assert.rejects(
+    checkout(service, [A1, A2], 'same-key-expire'),
+    (err) => err instanceof ApiError && err.code === 'seat_not_held',
+  );
+  const order = await repo.findByReference(first.reference);
+  assert.equal(order?.status, 'failed');
+  assert.equal(gateway.cancelled.length, 1);
+});
+
+test('replaying an open order whose hold ended after Stripe already paid keeps the order open', async () => {
+  const repo = createFakeOrderRepo();
+  const gateway = createFakePaymentGateway();
+  let held = true;
+  const service = createCheckoutService({
+    repo,
+    gateway,
+    bookings: {
+      verifyHolds: async (req) => {
+        if (!held) throw new ApiError('seat_not_held', { seatIds: [...req.seatIds] });
+        return { showtimeId: req.showtimeId, priceCents: 1200, seats: req.seatIds.map((id, i) => ({ id, row: 'A', number: i + 1 })) };
+      },
+    },
+  });
+
+  const first = await checkout(service, [A1, A2], 'key-paid-expired');
+  const piId = (await repo.findByReference(first.reference))!.stripePaymentIntentId;
+  gateway.cancelFails.add(piId);
+  gateway.intents.get(piId)!.status = 'succeeded';
+  held = false;
+
+  const replayed = await checkout(service, [A1, A2], 'key-paid-expired');
+  assert.equal(replayed.reference, first.reference);
+  assert.equal((await repo.findByReference(first.reference))!.status, 'requires_payment');
+});
+
+test('same seats after a refunded order gets a fresh order and PaymentIntent even with the same idempotency key', async () => {
+  const { service, repo, gateway } = boot(1200);
+  const first = await checkout(service, [A1, A2], 'same-key-after-refund');
+  const firstOrder = [...repo.orders.values()][0]!;
+  await repo.setStatus(firstOrder.id, 'refunded');
+
+  const second = await checkout(service, [A1, A2], 'same-key-after-refund');
+  assert.equal(second.created, true);
+  assert.notEqual(second.reference, first.reference);
+  assert.notEqual(second.clientSecret, first.clientSecret);
+  assert.equal(repo.orders.size, 2);
+  assert.equal(gateway.intents.size, 2);
+});
+
+test('retrying createPaymentIntent after order save failure sends the exact same metadata.reference', async () => {
+  const repo = createFakeOrderRepo();
+  const gateway = createFakePaymentGateway();
+  const seenMetadataRefs: string[] = [];
+  const origCreate = gateway.createPaymentIntent.bind(gateway);
+  gateway.createPaymentIntent = async (params) => {
+    seenMetadataRefs.push(params.metadata.reference ?? '');
+    return origCreate(params);
+  };
+  let failOnce = true;
+  const origSave = repo.createOrder.bind(repo);
+  repo.createOrder = async (input) => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error('transient db write failure');
+    }
+    return origSave(input);
+  };
+  const service = createCheckoutService({
+    repo,
+    gateway,
+    bookings: {
+      verifyHolds: async (req) => ({ showtimeId: req.showtimeId, priceCents: 1200, seats: req.seatIds.map((id, i) => ({ id, row: 'A', number: i + 1 })) }),
+    },
+  });
+
+  await assert.rejects(checkout(service, [A1, A2], 'stable-ref-key'), /transient db write failure/);
+  const second = await checkout(service, [A1, A2], 'stable-ref-key');
+
+  assert.equal(seenMetadataRefs.length, 2);
+  assert.equal(seenMetadataRefs[0], seenMetadataRefs[1], 'retry must reuse the same deterministic reference metadata');
+  assert.equal(second.reference, seenMetadataRefs[0]);
 });
 
 test('preview verifies holds and returns formatted subtotal, fee, total and remaining ms without creating an order or PaymentIntent', async () => {

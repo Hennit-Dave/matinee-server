@@ -62,7 +62,7 @@ export interface OrderRepo {
   findByOwnerIdempotencyKey(ownerId: string, idempotencyKey: string): Promise<OrderRecord | null>;
   findOpenOrderForSeats(ownerId: string, showtimeId: string, seatIds: readonly string[]): Promise<OrderRecord | null>;
   activeOrderSeatIds(ownerId: string, showtimeId: string): Promise<Set<string>>;
-  findAbandonedOrders(olderThan: Date, limit?: number): Promise<OrderRecord[]>;
+  findAbandonedOrders(olderThan: Date, limit?: number, after?: { createdAt: Date; id: string }): Promise<OrderRecord[]>;
   findByPaymentIntentId(paymentIntentId: string): Promise<OrderRecord | null>;
   findByReference(reference: string): Promise<OrderRecord | null>;
   /** Every order on one showtime, for the cancelled-showtime refund job (ADR 0020). */
@@ -164,11 +164,22 @@ export function createOrderRepo(db: DbClients): OrderRepo {
       return new Set(rows.flatMap((row) => (row.seatIds as string[]) ?? []));
     },
 
-    async findAbandonedOrders(olderThan, limit = 50) {
+    async findAbandonedOrders(olderThan, limit = 50, after) {
       const rows = await db.primary.order.findMany({
-        where: { status: 'requires_payment', createdAt: { lt: olderThan } },
+        where: {
+          status: 'requires_payment',
+          createdAt: { lt: olderThan },
+          ...(after
+            ? {
+                OR: [
+                  { createdAt: { gt: after.createdAt } },
+                  { createdAt: after.createdAt, id: { gt: after.id } },
+                ],
+              }
+            : {}),
+        },
         select: ORDER_SELECT,
-        orderBy: { createdAt: 'asc' },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         take: limit,
       });
       return rows.map((r) => toRecord(r as unknown as Record<string, unknown>));

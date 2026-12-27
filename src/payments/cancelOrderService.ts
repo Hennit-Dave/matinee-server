@@ -43,8 +43,18 @@ export function createCancelOrderService(deps: CancelOrderServiceDeps): CancelOr
       if (order.status === 'succeeded') {
         throw new ApiError('payment_in_progress');
       }
-      if (order.status === 'failed' || order.status === 'refunded') {
-        return { reference: order.reference, status: order.status, released: [] };
+      if (order.status === 'failed') {
+        // Retry releasing seats in case Redis was down the first time this order was cancelled.
+        const { released } = await bookings.releaseHolds({
+          showtimeId: order.showtimeId,
+          ownerId,
+          seatIds: order.seatIds,
+          requestId,
+        });
+        return { reference: order.reference, status: 'failed', released };
+      }
+      if (order.status === 'refunded') {
+        return { reference: order.reference, status: 'refunded', released: [] };
       }
 
       try {
