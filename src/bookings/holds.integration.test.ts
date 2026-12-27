@@ -249,6 +249,46 @@ test('confirm returns the server-priced booking, writes one row per seat, and le
   }
 });
 
+test('releasing a hold after a booking is paid does not affect the booking or reopen the seats', { skip }, async () => {
+  const stack = await openStack();
+  try {
+    const { showtimeId, seatIds } = await freshShowtime(stack.db, 2, stack.redis);
+    const alice = ownerId();
+    const bob = ownerId();
+
+    const hold = await call(stack, 'POST', `/showtimes/${showtimeId}/holds`, alice, { seatIds });
+    assert.equal(hold.status, 201);
+
+    const booked = await call(stack, 'POST', `/showtimes/${showtimeId}/bookings`, alice, { seatIds });
+    assert.equal(booked.status, 201);
+    const booking = BookingResponseSchema.parse(await booked.json());
+
+    // Even if a stale screen sends DELETE /holds after payment succeeds, the paid booking stays safe.
+    const released = await call(stack, 'DELETE', `/showtimes/${showtimeId}/holds`, alice, { seatIds });
+    assert.equal(released.status, 200);
+    assert.deepEqual(ReleaseResponseSchema.parse(await released.json()).released, seatIds);
+
+    const rows = await stack.db.primary.booking.findMany({ where: { showtimeId }, orderBy: { seatId: 'asc' } });
+    assert.equal(rows.length, 2);
+    assert.ok(rows.every((r) => r.reference === booking.reference && r.ownerId === alice));
+
+    const statuses = await seatStatuses(stack, showtimeId, bob);
+    for (const seatId of seatIds) {
+      assert.equal(statuses.get(seatId), 'sold', 'paid seat stays sold after hold release');
+    }
+
+    // Bob cannot even acquire a hold on those paid seats afterwards (409 seat_taken, no hold left behind).
+    const steal = await stack.bookings.acquireHolds({ showtimeId, ownerId: bob, seatIds }).catch((e: unknown) => e);
+    assert.ok(steal instanceof ApiError);
+    assert.equal(steal.code, 'seat_taken');
+    assert.deepEqual([...(steal.seatIds ?? [])].sort(), [...seatIds].sort());
+    assert.equal(await stack.redis.get(holdKey(showtimeId, seatIds[0]!)), null);
+    assert.equal(await stack.redis.get(holdKey(showtimeId, seatIds[1]!)), null);
+  } finally {
+    await stack.close();
+  }
+});
+
 test('the database alone refuses a seat sold twice (the final guard)', { skip }, async () => {
   const stack = await openStack();
   try {
