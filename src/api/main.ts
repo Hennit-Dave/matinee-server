@@ -10,6 +10,7 @@ import { createBullMqConnection, createRedisClient } from '../jobs/connection.js
 import { createPaymentQueue, type PaymentQueue } from '../jobs/queue.js';
 import { createMovieCache, createRedisStore } from '../movies/cache.js';
 import { createMovieService } from '../movies/service.js';
+import { createCancelOrderService, type CancelOrderService } from '../payments/cancelOrderService.js';
 import { createCheckoutService, type CheckoutService } from '../payments/checkoutService.js';
 import { createStripeEventRepo } from '../payments/eventRepo.js';
 import { createOrderRepo } from '../payments/orderRepo.js';
@@ -137,28 +138,37 @@ const waitingRoom = createWaitingRoom({
 const showtimeExists = async (id: string) => (await db.reader.$replica().showtime.findUnique({ where: { id }, select: { id: true } })) !== null;
 const ryow = createRedisRyowStore(redis);
 const seats = createSeatService(db, { repo: bookingRepo, holds, ryow });
-const bookings = createBookingService({ repo: bookingRepo, holds, ryow, logger });
 
-// Payments (ADR 0019): checkout and the webhook, mounted only when both Stripe keys are present. The BullMQ
-// producer uses its own Redis connection (maxRetriesPerRequest: null) on the same Railway Redis (ADR 0008).
+// Payments (ADR 0019): checkout, webhook, order status, and cancelOrder are mounted only when both Stripe keys
+// are present. The BullMQ producer uses its own Redis connection on the same Railway Redis (ADR 0008).
 const stripeConfig = readStripeConfig();
+const orderRepo = stripeConfig.secretKey && stripeConfig.webhookSecret ? createOrderRepo(db) : undefined;
+const bookings = createBookingService({
+  repo: bookingRepo,
+  holds,
+  ryow,
+  logger,
+  activePaymentSeatIds: orderRepo ? (ownerId, showtimeId) => orderRepo.activeOrderSeatIds(ownerId, showtimeId) : undefined,
+});
+
 let checkout: CheckoutService | undefined;
 let webhook: WebhookService | undefined;
 let orderStatus: OrderStatusService | undefined;
+let cancelOrder: CancelOrderService | undefined;
 let tickets: TicketsService | undefined;
 let paymentQueue: PaymentQueue | undefined;
 let bullMq: Redis | undefined;
 let cancel: CancelShowtimeService | undefined;
 const adminKey = readAdminApiKey();
-if (stripeConfig.secretKey && stripeConfig.webhookSecret) {
+if (stripeConfig.secretKey && stripeConfig.webhookSecret && orderRepo) {
   const gateway = createStripeGateway({ secretKey: stripeConfig.secretKey, webhookSecret: stripeConfig.webhookSecret });
-  const orderRepo = createOrderRepo(db);
   const eventRepo = createStripeEventRepo(db);
   bullMq = createBullMqConnection(logger);
   paymentQueue = createPaymentQueue(bullMq);
-  checkout = createCheckoutService({ repo: orderRepo, gateway, bookings, logger });
+  checkout = createCheckoutService({ repo: orderRepo, gateway, bookings, holds, logger });
   webhook = createWebhookService({ gateway, events: eventRepo, enqueue: (name, data, jobId) => paymentQueue!.add(name, data, jobId), logger });
   orderStatus = createOrderStatusService({ repo: orderRepo, movies, logger });
+  cancelOrder = createCancelOrderService({ repo: orderRepo, gateway, bookings, logger });
   tickets = createTicketsService({ repo: orderRepo, movies, logger });
   // The admin cancel endpoint (ADR 0020) is mounted only when the admin key is also set; the refund job rides the
   // same payments queue.
@@ -175,7 +185,7 @@ if (stripeConfig.secretKey && stripeConfig.webhookSecret) {
 // keeps the per-install limits (policies.ts, ADR 0016's open item).
 const rateLimiter = createRateLimiter({ store: createRedisRateLimitStore(redis), logger, policies: policiesForProfile(holdCaps.profile) });
 
-const app = createApp({ logger, db, redis, movies, showtimes, seats, bookings, checkout, webhook, orderStatus, tickets, cancel, adminKey, rateLimiter, waitingRoom, showtimeExists, maxInFlight: overload.maxInFlight });
+const app = createApp({ logger, db, redis, movies, showtimes, seats, bookings, checkout, webhook, orderStatus, cancelOrder, tickets, cancel, adminKey, rateLimiter, waitingRoom, showtimeExists, maxInFlight: overload.maxInFlight });
 
 const server = app.listen(port, () => {
   logger.info('api_listening', { port });

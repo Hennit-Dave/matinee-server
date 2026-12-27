@@ -25,6 +25,8 @@ export type ErrorCode =
   | 'server_busy'
   | 'idempotency_mismatch'
   | 'payment_unavailable'
+  | 'price_changed'
+  | 'payment_in_progress'
   | 'showtime_cancelled'
   | 'invalid_admin_key';
 
@@ -46,6 +48,8 @@ const STATUS: Record<ErrorCode, number> = {
   server_busy: 503,
   idempotency_mismatch: 409,
   payment_unavailable: 503,
+  price_changed: 409,
+  payment_in_progress: 409,
   showtime_cancelled: 410,
   invalid_admin_key: 403,
 };
@@ -76,6 +80,8 @@ const MESSAGE: Record<ErrorCode, string> = {
   // Payments slice (ADR 0019). The idempotency key was already used with a different payload; payment setup is unavailable right now.
   idempotency_mismatch: 'That request id was already used for a different order.',
   payment_unavailable: 'Payment is temporarily unavailable. Please try again shortly.',
+  price_changed: 'The ticket price changed. Please review the updated total and try again.',
+  payment_in_progress: 'This payment has already completed or is still processing.',
   // Cancelled showtimes (ADR 0020). The first means "this showing no longer exists for booking" (a 410, permanent);
   // the second guards the admin cancel endpoint until real auth exists (a wrong or missing admin key).
   showtime_cancelled: 'This showing has been cancelled.',
@@ -123,6 +129,15 @@ export class ApiError extends Error {
   readonly retryAfterSeconds?: number;
   /** Only on `hold_limit_reached`: which cap was hit (`owner` or `address`), how high it is, and how many seats are held. */
   readonly holdLimit?: { scope: 'owner' | 'address'; limit: number; held: number };
+  /** Only on `price_changed`: the server's fresh pricing breakdown so the app can update the summary immediately. */
+  readonly pricing?: {
+    seatTotalCents: number;
+    seatTotalFormatted: string;
+    feeCents: number;
+    feeFormatted: string;
+    totalCents: number;
+    totalFormatted: string;
+  };
 
   constructor(
     code: ErrorCode,
@@ -132,6 +147,14 @@ export class ApiError extends Error {
       seatIds?: string[];
       retryAfterSeconds?: number;
       holdLimit?: { scope: 'owner' | 'address'; limit: number; held: number };
+      pricing?: {
+        seatTotalCents: number;
+        seatTotalFormatted: string;
+        feeCents: number;
+        feeFormatted: string;
+        totalCents: number;
+        totalFormatted: string;
+      };
     },
   ) {
     super(MESSAGE[code]);
@@ -143,6 +166,7 @@ export class ApiError extends Error {
     this.reason = options?.reason;
     this.retryAfterSeconds = options?.retryAfterSeconds;
     this.holdLimit = options?.holdLimit;
+    this.pricing = options?.pricing;
   }
 }
 
@@ -227,6 +251,7 @@ export function createErrorHandler(logger: Logger): ErrorRequestHandler {
         ...(apiError.details ? { details: apiError.details } : {}),
         ...(apiError.seatIds ? { seatIds: apiError.seatIds } : {}),
         ...(apiError.holdLimit ? apiError.holdLimit : {}),
+        ...(apiError.pricing ? { pricing: apiError.pricing } : {}),
       },
     });
   };

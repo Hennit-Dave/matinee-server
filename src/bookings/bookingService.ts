@@ -54,10 +54,15 @@ export interface BookingServiceDeps {
   logger?: Logger;
   /** Injectable for tests. */
   now?: () => number;
+  /**
+   * Returns seats belonging to an open `requires_payment` order for `(ownerId, showtimeId)`.
+   * `releaseHolds` never frees those seats, so a payment in progress can never lose its hold.
+   */
+  activePaymentSeatIds?: (ownerId: string, showtimeId: string) => Promise<Set<string>>;
 }
 
 export function createBookingService(deps: BookingServiceDeps): BookingService {
-  const { repo, holds, ryow, logger } = deps;
+  const { repo, holds, ryow, logger, activePaymentSeatIds } = deps;
   const now = deps.now ?? Date.now;
 
   /** Redis trouble becomes the one retryable 503 for every hold route; anything else is left alone. */
@@ -206,8 +211,21 @@ export function createBookingService(deps: BookingServiceDeps): BookingService {
     releaseHolds: (request) =>
       logged({ ok: 'hold_released', rejected: 'hold_release_rejected' }, request, async () => {
         await checkSeats('replica', request);
+        const protectedSeats = activePaymentSeatIds
+          ? await activePaymentSeatIds(request.ownerId, request.showtimeId)
+          : new Set<string>();
+        const releasable = request.seatIds.filter((id) => !protectedSeats.has(id));
+        if (releasable.length < request.seatIds.length) {
+          logger?.info('hold_release_skipped_active_order', {
+            requestId: request.requestId,
+            userId: request.ownerId,
+            showtimeId: request.showtimeId,
+            seatCount: request.seatIds.length - releasable.length,
+          });
+        }
+        if (releasable.length === 0) return { released: [] };
         try {
-          return { released: await holds.release(request.showtimeId, request.ownerId, request.seatIds) };
+          return { released: await holds.release(request.showtimeId, request.ownerId, releasable) };
         } catch (err) {
           throw unavailable(err, request);
         }

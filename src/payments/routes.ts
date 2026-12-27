@@ -8,8 +8,10 @@ import { recordRouteBase } from '../http/logger.js';
 import { validateRequest } from '../http/validate.js';
 import type { LimitFactory } from '../ratelimit/limiter.js';
 import { ShowtimeIdParamsSchema } from '../showtimes/seat.js';
+import type { CancelOrderService } from './cancelOrderService.js';
 import type { CheckoutService } from './checkoutService.js';
 import type { OrderStatusService } from './orderStatus.js';
+import { CheckoutBodySchema } from './payments.js';
 import type { TicketsService } from './tickets.js';
 import type { WebhookService } from './webhookService.js';
 
@@ -29,18 +31,41 @@ export function createCheckoutRouter(service: CheckoutService, limit: LimitFacto
 
   const callerId = clientIdHeader({ required: true });
 
-  // POST /showtimes/:id/checkout { seatIds } + X-Client-Id + Idempotency-Key. The order is the one every route
-  // uses (ADR 0016): who is calling, then the rate limit, then the parsed + validated body.
+  // POST /showtimes/:id/checkout/preview { seatIds } + X-Client-Id. Read-only: verifies holds and returns
+  // server-formatted subtotal, fee, total and remaining hold time without creating any order or PaymentIntent.
   router.post(
-    '/:id/checkout',
+    '/:id/checkout/preview',
     callerId,
-    limit('checkout'),
+    limit('orderStatus'),
     jsonBody(),
     validateRequest({ params: ShowtimeIdParamsSchema, body: SeatIdsBodySchema }),
     async (req, res) => {
       const { params, body } = req.validated as {
         params: z.output<typeof ShowtimeIdParamsSchema>;
         body: z.output<typeof SeatIdsBodySchema>;
+      };
+      const result = await service.preview({
+        showtimeId: params.id,
+        ownerId: String(res.locals.clientId),
+        seatIds: body.seatIds,
+        requestId: String(res.locals.requestId ?? ''),
+      });
+      res.json(result);
+    },
+  );
+
+  // POST /showtimes/:id/checkout { seatIds, expectedTotalCents? } + X-Client-Id + Idempotency-Key. The order is
+  // the one every route uses (ADR 0016): who is calling, then the rate limit, then the parsed + validated body.
+  router.post(
+    '/:id/checkout',
+    callerId,
+    limit('checkout'),
+    jsonBody(),
+    validateRequest({ params: ShowtimeIdParamsSchema, body: CheckoutBodySchema }),
+    async (req, res) => {
+      const { params, body } = req.validated as {
+        params: z.output<typeof ShowtimeIdParamsSchema>;
+        body: z.output<typeof CheckoutBodySchema>;
       };
       const idempotencyKey = req.get(IDEMPOTENCY_KEY_HEADER);
       if (!idempotencyKey) {
@@ -50,6 +75,7 @@ export function createCheckoutRouter(service: CheckoutService, limit: LimitFacto
         showtimeId: params.id,
         ownerId: String(res.locals.clientId),
         seatIds: body.seatIds,
+        expectedTotalCents: body.expectedTotalCents,
         idempotencyKey,
         requestId: String(res.locals.requestId ?? ''),
       });
@@ -97,7 +123,11 @@ export function createStripeWebhookRouter(service: WebhookService): Router {
   return router;
 }
 
-export function createOrderStatusRouter(service: OrderStatusService, limit: LimitFactory): Router {
+export function createOrderStatusRouter(
+  service: OrderStatusService,
+  limit: LimitFactory,
+  cancelOrder?: CancelOrderService,
+): Router {
   const router = Router();
   router.use(recordRouteBase);
 
@@ -115,6 +145,26 @@ export function createOrderStatusRouter(service: OrderStatusService, limit: Limi
       res.json(result);
     },
   );
+
+  // POST /orders/:reference/cancel — cancels an unpaid PaymentIntent in Stripe FIRST, marks the order failed,
+  // then releases the seats. Refuses with 409 payment_in_progress if the payment already succeeded/is moving.
+  if (cancelOrder) {
+    router.post(
+      '/orders/:reference/cancel',
+      clientIdHeader({ required: true }),
+      limit('orderStatus'),
+      validateRequest({ params: OrderReferenceParamsSchema }),
+      async (req, res) => {
+        const { reference } = req.validated!.params as z.output<typeof OrderReferenceParamsSchema>;
+        const result = await cancelOrder.cancel({
+          reference,
+          ownerId: String(res.locals.clientId),
+          requestId: String(res.locals.requestId ?? ''),
+        });
+        res.json(result);
+      },
+    );
+  }
 
   return router;
 }

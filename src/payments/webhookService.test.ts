@@ -46,3 +46,16 @@ test('an event that is not a succeeded payment is recorded but NOT enqueued', as
   assert.equal(events.events.get('evt_2')?.type, 'payment_intent.created');
   assert.equal(enqueued.length, 0);
 });
+
+test('payment_intent.payment_failed is recorded and ignored so a retried payment can still succeed', async () => {
+  const { service, gateway, events, enqueued } = boot();
+  gateway.nextEvent = { id: 'evt_fail', type: 'payment_intent.payment_failed', paymentIntentId: 'pi_retry' };
+  await service.handle({ rawBody: BODY, signatureHeader: 't=1,v1=ok' });
+  assert.equal(events.events.get('evt_fail')?.type, 'payment_intent.payment_failed');
+  assert.equal(enqueued.length, 0, 'failed attempt does not close the order');
+
+  // Retry succeeds on the same PaymentIntent.
+  gateway.nextEvent = { id: 'evt_ok', type: 'payment_intent.succeeded', paymentIntentId: 'pi_retry' };
+  await service.handle({ rawBody: BODY, signatureHeader: 't=1,v1=ok' });
+  assert.deepEqual(enqueued, [{ name: JOB_PAYMENT_SUCCEEDED, data: { eventId: 'evt_ok', paymentIntentId: 'pi_retry' }, jobId: 'evt_ok' }]);
+});
