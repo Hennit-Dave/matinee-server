@@ -7,6 +7,7 @@ import { createRedisRyowStore } from '../bookings/ryow.js';
 import { closeDbClients, createDbClients } from '../db/clients.js';
 import { createLogger } from '../http/logger.js';
 import { createTmdbMovieSource } from '../movies/tmdb.js';
+import { closeAbandonedOrders } from '../payments/abandonedOrders.js';
 import { createStripeEventRepo } from '../payments/eventRepo.js';
 import { createOrderRepo } from '../payments/orderRepo.js';
 import { handlePaymentSucceeded, type PaymentJobPayload } from '../payments/processor.js';
@@ -16,6 +17,7 @@ import { createShowtimeCancelRepo } from '../showtimes/cancelRepo.js';
 import { createShowtimeTopUp } from '../showtimes/topUp.js';
 import { createBullMqConnection, createRedisClient } from './connection.js';
 import { JOB_PAYMENT_SUCCEEDED, JOB_SHOWTIME_CANCELLED, PAYMENT_QUEUE_NAME } from './queue.js';
+import { JOB_ABANDONED_ORDERS, startAbandonedOrdersSchedule } from './abandonedOrdersJob.js';
 import { JOB_SHOWTIMES_TOP_UP, handleTopUpJob, startTopUpSchedule } from './topUpJob.js';
 import { captureException, initSentry } from '../observability/sentry.js';
 
@@ -83,6 +85,11 @@ const worker = new Worker(
       await settleCancelledShowtime({ repo: orderRepo, gateway, bookings: bookingRepo, holds, logger }, job.data as CancelRefundPayload);
     } else if (job.name === JOB_SHOWTIMES_TOP_UP) {
       await handleTopUpJob(topUp);
+    } else if (job.name === JOB_ABANDONED_ORDERS) {
+      const summary = await closeAbandonedOrders({ repo: orderRepo, gateway, holds, logger });
+      logger.info('abandoned_orders_swept', {
+        note: `checked=${summary.checked} closed=${summary.closed} skippedHeld=${summary.skippedHeld} skippedUnclosed=${summary.skippedUnclosed}`,
+      });
     }
     // Any other job kind is acked (nothing to do).
   },
@@ -116,6 +123,7 @@ logger.info('worker_started', { note: PAYMENT_QUEUE_NAME });
 
 const queue = new Queue(PAYMENT_QUEUE_NAME, { connection: bullMq });
 void startTopUpSchedule(queue, logger);
+void startAbandonedOrdersSchedule(queue, logger);
 
 async function shutdown(signal: NodeJS.Signals): Promise<void> {
   logger.info('worker_shutting_down', { reason: signal });

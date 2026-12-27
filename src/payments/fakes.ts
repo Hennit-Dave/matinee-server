@@ -90,6 +90,28 @@ export function createFakeOrderRepo(): FakeOrderRepo {
     async findByOwnerIdempotencyKey(ownerId, idempotencyKey) {
       return [...repo.orders.values()].find((o) => o.ownerId === ownerId && o.idempotencyKey === idempotencyKey) ?? null;
     },
+    async findOpenOrderForSeats(ownerId, showtimeId, seatIds) {
+      const target = [...seatIds].sort().join(',');
+      return (
+        [...repo.orders.values()]
+          .filter((o) => o.ownerId === ownerId && o.showtimeId === showtimeId && o.status === 'requires_payment')
+          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+          .find((o) => [...o.seatIds].sort().join(',') === target) ?? null
+      );
+    },
+    async activeOrderSeatIds(ownerId, showtimeId) {
+      return new Set(
+        [...repo.orders.values()]
+          .filter((o) => o.ownerId === ownerId && o.showtimeId === showtimeId && o.status === 'requires_payment')
+          .flatMap((o) => o.seatIds),
+      );
+    },
+    async findAbandonedOrders(olderThan, limit = 50) {
+      return [...repo.orders.values()]
+        .filter((o) => o.status === 'requires_payment' && o.createdAt.getTime() < olderThan.getTime())
+        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+        .slice(0, limit);
+    },
     async findByPaymentIntentId(paymentIntentId) {
       return [...repo.orders.values()].find((o) => o.stripePaymentIntentId === paymentIntentId) ?? null;
     },

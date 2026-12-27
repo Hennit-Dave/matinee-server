@@ -17,6 +17,7 @@ import type { SeatService } from '../showtimes/seat.js';
 import type { ShowtimeService } from '../showtimes/showtime.js';
 import { createQueueRouter } from '../waitingroom/routes.js';
 import type { WaitingRoom } from '../waitingroom/waitingRoom.js';
+import type { CancelOrderService } from '../payments/cancelOrderService.js';
 import type { CheckoutService } from '../payments/checkoutService.js';
 import { createCheckoutRouter, createOrderStatusRouter, createStripeWebhookRouter, createTicketsRouter } from '../payments/routes.js';
 import type { OrderStatusService } from '../payments/orderStatus.js';
@@ -45,6 +46,8 @@ export interface AppDeps {
   webhook?: WebhookService;
   /** The confirmation poll (payments P2), mounted under /orders. When absent the route is not mounted. */
   orderStatus?: OrderStatusService;
+  /** Cancels an unpaid order's PaymentIntent and then releases its seats. */
+  cancelOrder?: CancelOrderService;
   /** The caller's tickets list (payments P3 follow-up), mounted at /tickets. When absent the route is not mounted. */
   tickets?: TicketsService;
   /**
@@ -108,7 +111,7 @@ export function createApp(deps: AppDeps) {
     app.use('/webhooks', createStripeWebhookRouter(deps.webhook));
   }
   if (deps.orderStatus) {
-    app.use(createOrderStatusRouter(deps.orderStatus, limit));
+    app.use(createOrderStatusRouter(deps.orderStatus, limit, deps.cancelOrder));
   }
   if (deps.tickets) {
     app.use(createTicketsRouter(deps.tickets, limit));

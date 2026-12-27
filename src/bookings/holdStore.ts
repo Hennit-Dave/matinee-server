@@ -81,6 +81,11 @@ export interface HoldStore {
   heldAmong(showtimeId: string, seatIds: readonly string[]): Promise<Set<string>>;
   /** How many seats of this showing `ownerId` holds right now: the waiting room lets a holder back in ahead of the line (ADR 0017). */
   heldCount(showtimeId: string, ownerId: string): Promise<number>;
+  /**
+   * Read-only: soonest remaining TTL (ms) across `seatIds` if `ownerId` currently holds ALL of them, or `null`
+   * if any seat is missing or held by someone else. Never extends TTLs.
+   */
+  expiresInMsFor?(showtimeId: string, ownerId: string, seatIds: readonly string[]): Promise<number | null>;
 }
 
 /**
@@ -274,6 +279,29 @@ export function createRedisHoldStore(redis: Redis, options: RedisHoldStoreOption
       if (seatIds.length === 0) return new Set();
       const values = await run(() => redis.mget(...keysFor(showtimeId, seatIds)));
       return new Set(seatIds.filter((_, i) => values[i] !== null && values[i] !== undefined));
+    },
+
+    async expiresInMsFor(showtimeId, ownerId, seatIds) {
+      if (seatIds.length === 0) return null;
+      const keys = keysFor(showtimeId, seatIds);
+      const replies = await run(() => {
+        const pipe = redis.pipeline();
+        for (const key of keys) {
+          pipe.get(key);
+          pipe.pttl(key);
+        }
+        return pipe.exec();
+      });
+      if (!replies || replies.length !== keys.length * 2) return null;
+      let soonest = Infinity;
+      for (let i = 0; i < keys.length; i++) {
+        const ownerReply = replies[i * 2];
+        const ttlReply = replies[i * 2 + 1];
+        if (!ownerReply || ownerReply[0] || ownerReply[1] !== ownerId) return null;
+        if (!ttlReply || ttlReply[0] || typeof ttlReply[1] !== 'number' || ttlReply[1] <= 0) return null;
+        if (ttlReply[1] < soonest) soonest = ttlReply[1];
+      }
+      return Number.isFinite(soonest) ? soonest : null;
     },
   };
 }

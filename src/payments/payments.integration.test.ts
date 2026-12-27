@@ -1,6 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createBookingRepo } from '../bookings/bookingRepo.js';
+import { createBookingService } from '../bookings/bookingService.js';
+import { createRedisHoldStore, holdKey } from '../bookings/holdStore.js';
+import { createRedisRyowStore } from '../bookings/ryow.js';
 import { freshShowtime, openStack, ownerId, skip, type Stack } from '../bookings/testkit.js';
+import { ApiError } from '../http/errors.js';
+import { createCancelOrderService } from './cancelOrderService.js';
 import { createCheckoutService } from './checkoutService.js';
 import { createStripeEventRepo } from './eventRepo.js';
 import { createFakePaymentGateway } from './fakes.js';
@@ -164,6 +170,99 @@ test('the confirmation poll on the refund path: refunded with the reason', { ski
       status: 'refunded',
       refundReason: 'hold_lapsed_refund',
     });
+  } finally {
+    await stack.close();
+  }
+});
+
+test('Alice & Bob: DELETE /holds cannot release seats with an open payment; cancel frees them only after Stripe cancels', { skip }, async () => {
+  const stack = await openStack();
+  try {
+    const { showtimeId, seatIds } = await freshShowtime(stack.db, 2, stack.redis);
+    const alice = ownerId();
+    const bob = ownerId();
+
+    const orderRepo = createOrderRepo(stack.db);
+    const holds = createRedisHoldStore(stack.redis);
+    const guardedBookings = createBookingService({
+      repo: createBookingRepo(stack.db),
+      holds,
+      ryow: createRedisRyowStore(stack.redis),
+      activePaymentSeatIds: (owner, st) => orderRepo.activeOrderSeatIds(owner, st),
+    });
+    const gateway = createFakePaymentGateway();
+    const checkout = createCheckoutService({ repo: orderRepo, gateway, bookings: guardedBookings, holds });
+    const cancelOrder = createCancelOrderService({ repo: orderRepo, gateway, bookings: guardedBookings });
+
+    await guardedBookings.acquireHolds({ showtimeId, ownerId: alice, seatIds });
+
+    // 1. Preview returns formatted breakdown + live expiresInMs and creates nothing.
+    const preview = await checkout.preview({ showtimeId, ownerId: alice, seatIds });
+    assert.equal(preview.seatTotalFormatted, '£37.00');
+    assert.equal(preview.feeFormatted, '£1.50');
+    assert.equal(preview.totalFormatted, '£38.50');
+    assert.ok(preview.expiresInMs > 0);
+    assert.equal(gateway.intents.size, 0);
+
+    // 2. Alice taps Pay -> requires_payment order exists.
+    const order = await checkout.checkout({ showtimeId, ownerId: alice, seatIds, idempotencyKey: 'alice-pay', expectedTotalCents: 3850 });
+    assert.equal(order.created, true);
+
+    // 3. Declined card webhook does not close the order.
+    const eventRepo = createStripeEventRepo(stack.db);
+    const webhook = createWebhookService({ gateway, events: eventRepo, enqueue: async () => {} });
+    gateway.nextEvent = { id: 'evt_declined', type: 'payment_intent.payment_failed', paymentIntentId: (await orderRepo.findByReference(order.reference))!.stripePaymentIntentId };
+    await webhook.handle({ rawBody: Buffer.from('{}'), signatureHeader: 't=1,v1=x' });
+    assert.equal((await orderRepo.findByReference(order.reference))!.status, 'requires_payment');
+
+    // 4. DELETE /holds while requires_payment is active must NOT release Alice's seats, so Bob gets 409 seat_taken.
+    const blockedRelease = await guardedBookings.releaseHolds({ showtimeId, ownerId: alice, seatIds });
+    assert.deepEqual(blockedRelease.released, []);
+    assert.equal(await stack.redis.get(holdKey(showtimeId, seatIds[0]!)), alice);
+    await assert.rejects(
+      guardedBookings.acquireHolds({ showtimeId, ownerId: bob, seatIds }),
+      (err) => err instanceof ApiError && err.code === 'seat_taken',
+    );
+
+    // 5. Alice cancels explicitly -> Stripe cancelled first, order marked failed, THEN seats released and Bob can hold them.
+    const cancelled = await cancelOrder.cancel({ reference: order.reference, ownerId: alice });
+    assert.equal(cancelled.status, 'canceled');
+    assert.deepEqual(cancelled.released.sort(), [...seatIds].sort());
+    assert.equal((await orderRepo.findByReference(order.reference))!.status, 'failed');
+    assert.equal(await stack.redis.get(holdKey(showtimeId, seatIds[0]!)), null);
+
+    const bobHold = await guardedBookings.acquireHolds({ showtimeId, ownerId: bob, seatIds });
+    assert.deepEqual(bobHold.seatIds.sort(), [...seatIds].sort());
+  } finally {
+    await stack.close();
+  }
+});
+
+test('declined card then retry succeeds on the same PaymentIntent: booked once, one charge', { skip }, async () => {
+  const stack = await openStack();
+  try {
+    const { showtimeId, seatIds } = await freshShowtime(stack.db, 2, stack.redis);
+    const alice = ownerId();
+    await stack.bookings.acquireHolds({ showtimeId, ownerId: alice, seatIds });
+
+    const p = wire(stack.db, stack.bookings);
+    const created = await p.checkout.checkout({ showtimeId, ownerId: alice, seatIds, idempotencyKey: 'retry-card' });
+    const order = (await p.orderRepo.findByReference(created.reference))!;
+
+    // First attempt declined.
+    p.gateway.nextEvent = { id: 'evt_fail_1', type: 'payment_intent.payment_failed', paymentIntentId: order.stripePaymentIntentId };
+    await p.webhook.handle({ rawBody: Buffer.from('{}'), signatureHeader: 't=1,v1=x' });
+    assert.equal((await p.orderRepo.findByReference(order.reference))!.status, 'requires_payment');
+
+    // Retry succeeds on the same PaymentIntent.
+    p.gateway.nextEvent = { id: 'evt_ok_1', type: WEBHOOK_EVENT_PAYMENT_SUCCEEDED, paymentIntentId: order.stripePaymentIntentId };
+    await p.webhook.handle({ rawBody: Buffer.from('{}'), signatureHeader: 't=1,v1=x' });
+    await p.process('evt_ok_1', order.stripePaymentIntentId);
+
+    assert.equal(await stack.db.primary.booking.count({ where: { reference: order.reference } }), 2);
+    const ledger = await p.orderRepo.ledgerFor(order.id);
+    assert.equal(ledger.filter((l) => l.kind === 'charge').length, 1);
+    assert.equal((await p.orderRepo.findByReference(order.reference))!.status, 'succeeded');
   } finally {
     await stack.close();
   }
